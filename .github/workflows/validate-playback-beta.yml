@@ -242,22 +242,25 @@ jobs:
             adb exec-out cat "$app_data/files/history.json" | jq -e 'any(.[]; .videoId == "rlnQaTest01" and .listenedMs == 10000)'
             adb exec-out cat "$app_data/shared_prefs/rln_upgrade_probe.xml" | cmp "$RUNNER_TEMP/rln_upgrade_probe.xml" -
           done
-      - name: Upload verified beta
-        uses: actions/upload-artifact@v4
+      - name: Upload verified beta APK
+        uses: actions/upload-artifact@v7
         with:
-          name: RLN-Global-1.2.1-build53-beta
-          path: |
-            dist/RLN-Global-1.2.1-build53-beta.apk
-            dist/SHA256SUMS.txt
+          path: dist/RLN-Global-1.2.1-build53-beta.apk
+          archive: false
           if-no-files-found: error
           retention-days: 30
-      - name: Upload verified control
-        uses: actions/upload-artifact@v4
+      - name: Upload verified control APK
+        uses: actions/upload-artifact@v7
         with:
-          name: RLN-Global-1.2.1-build53-control
-          path: |
-            dist/RLN-Global-1.2.1-build53-control.apk
-            dist/SHA256SUMS.txt
+          path: dist/RLN-Global-1.2.1-build53-control.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload APK checksums
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/SHA256SUMS.txt
+          archive: false
           if-no-files-found: error
           retention-days: 30
       - name: Upload JVM test reports
