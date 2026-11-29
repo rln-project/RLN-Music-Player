@@ -1,0 +1,275 @@
+name: Validate signed RLN playback beta 53
+
+on:
+  push:
+    branches: [feature/playback-performance]
+    paths: [RLN-Music-Player-source.tar.gz, .github/workflows/validate-playback-beta.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  global:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      PACKAGE_NAME: com.rln.musicplayer
+      CERT_SHA256: 43f8d1591f70239277bc7374bd0b80c693829a251fac9e3a00d5e12d5d274467
+      ANDROID_SERIAL: emulator-5554
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Extract source and record provenance
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 4655e4a3b40d2818e359807fb0c54abfe5805c4a HEAD
+          for revision in 4655e4a3b40d2818e359807fb0c54abfe5805c4a df3679ecdec8fb8db65a498fd4ab07e7fbdce6c8; do
+            test "$(git rev-parse "$revision:RLN-Music-Player-source.tar.gz")" = 68f3be8cdc9040d2377d0bd294ee01ad32d136ec
+          done
+          mkdir source
+          tar -xzf RLN-Music-Player-source.tar.gz -C source
+          sha256sum RLN-Music-Player-source.tar.gz
+          git rev-parse HEAD
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-37.0 build-tools;36.0.0 ndk;27.2.12479018 cmake;3.22.1 emulator system-images;android-35;google_apis;x86_64
+      - name: Check the SDK used by the build
+        run: |
+          set -euo pipefail
+          sdkmanager --version
+          sdkmanager --list_installed
+          test -f "$ANDROID_HOME/platforms/android-37.0/android.jar"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+      - name: Start the upgrade test emulator
+        run: |
+          set -euo pipefail
+          sudo chmod a+rw /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/rln-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd --force --name rln-upgrade \
+            --package 'system-images;android-35;google_apis;x86_64' --path "$ANDROID_AVD_HOME/rln-upgrade.avd"
+          avdmanager list avd
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx rln-upgrade
+          log="$RUNNER_TEMP/emulator.log"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd rln-upgrade -port 5554 -accel on -no-window -noaudio -no-boot-anim -no-snapshot -camera-back none -gpu swiftshader > "$log" 2>&1 </dev/null &
+          emulator_pid=$!
+          trap 'status=$?; if (( status != 0 )); then tail -100 "$log" || true; fi' EXIT
+          adb start-server
+          for attempt in {1..100}; do
+            kill -0 "$emulator_pid"
+            if [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then
+              adb shell input keyevent 82
+              exit 0
+            fi
+            sleep 3
+          done
+          adb devices -l
+          exit 1
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run all JVM tests
+        working-directory: source
+        run: |
+          # AGP's host tests reuse the app manifest. Provide Compose's test
+          # activity for the release-flavoured tests in this invocation only.
+          cat > "$RUNNER_TEMP/compose-host-tests.gradle" <<'GRADLE'
+          gradle.beforeProject { project ->
+              if (project.path == ':app') {
+                  project.pluginManager.withPlugin('com.android.application') {
+                      project.dependencies.add('releaseImplementation', 'androidx.compose.ui:ui-test-manifest')
+                  }
+              }
+          }
+          GRADLE
+          ./gradlew --no-daemon --init-script "$RUNNER_TEMP/compose-host-tests.gradle" \
+            -PrlnPlaybackBeta=true -PrlnEarlyFallback=true -PrlnEarlyFallbackDelayMs=1000 :core:test :app:test
+      - name: Check release lint with SDK 37.0
+        id: release_lint
+        working-directory: source
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/release-lint.log"
+          if ./gradlew --no-daemon -PrlnPlaybackBeta=true -PrlnEarlyFallback=true \
+              :app:lintVitalRelease --stacktrace > "$log" 2>&1; then
+            echo "sdk_lookup_blocked=false" >> "$GITHUB_OUTPUT"
+          elif grep -Fq 'java.lang.NumberFormatException: For input string: "37.0"' "$log" &&
+               grep -Fq 'SimplePlatformLookup$Companion.platformFromSourceProp' "$log"; then
+            echo "sdk_lookup_blocked=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Release lint could not run. AGP 8.10.1 cannot parse SDK 37.0 platform metadata. SDK levels are unchanged."
+          else
+            cat "$log"
+            exit 1
+          fi
+      - name: Upload release lint log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RLN-Beta-53-release-lint
+          path: ${{ runner.temp }}/release-lint.log
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Build signed beta and control
+        working-directory: source
+        env:
+          SDK_LOOKUP_BLOCKED: ${{ steps.release_lint.outputs.sdk_lookup_blocked }}
+          KEYSTORE_BASE64: ${{ secrets.RLN_KEYSTORE_BASE64 }}
+          RLN_KEYSTORE_PASSWORD: ${{ secrets.RLN_KEYSTORE_PASSWORD }}
+          RLN_KEY_ALIAS: ${{ secrets.RLN_KEY_ALIAS }}
+          RLN_KEY_PASSWORD: ${{ secrets.RLN_KEY_PASSWORD }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+          DISCORD_APP_ID: ${{ vars.DISCORD_APP_ID || secrets.DISCORD_APP_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_BASE64"
+          test -n "$RLN_KEYSTORE_PASSWORD"
+          test -n "$RLN_KEY_ALIAS"
+          test -n "$RLN_KEY_PASSWORD"
+          umask 077
+          export RLN_KEYSTORE="$RUNNER_TEMP/playback-beta.keystore"
+          trap 'rm -f "$RLN_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RLN_KEYSTORE"
+          unset KEYSTORE_BASE64
+          mkdir -p ../dist
+          lint_args=()
+          if [[ "$SDK_LOOKUP_BLOCKED" == true ]]; then
+            lint_args=(-x :core:lintVitalAnalyzeRelease -x :app:lintVitalAnalyzeRelease -x :app:lintVitalReportRelease -x :app:lintVitalRelease)
+          fi
+          for mode in beta control; do
+            enabled=false
+            if [[ "$mode" == beta ]]; then enabled=true; fi
+            ./gradlew --no-daemon -PrlnPlaybackBeta=true -PrlnEarlyFallback="$enabled" \
+              -PrlnEarlyFallbackDelayMs=1000 :app:assembleRelease "${lint_args[@]}"
+            grep -F "EARLY_FALLBACK = $enabled;" core/build/generated/source/buildConfig/release/com/opentune/core/BuildConfig.java
+            grep -F 'EARLY_FALLBACK_DELAY_MS = 1000L;' core/build/generated/source/buildConfig/release/com/opentune/core/BuildConfig.java
+            cp app/build/outputs/apk/release/app-universal-release.apk "../dist/RLN-Global-1.2.1-build53-$mode.apk"
+          done
+      - name: Obtain signed build 52 from its validation run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46085943944" --jq .head_sha)" = df3679ecdec8fb8db65a498fd4ab07e7fbdce6c8
+          gh run download 46085943944 --repo "$GITHUB_REPOSITORY" \
+            --name RLN-Music-Player-Global-v1.2.0-build52 --dir baseline
+          (cd baseline && sha256sum -c SHA256SUMS.txt)
+      - name: Verify certificate, package, versions and native libraries
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          for apk in baseline/*.apk dist/*.apk; do
+            cert=$("$tools/apksigner" verify --verbose --print-certs -Werr "$apk")
+            test "$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$cert")" = "$CERT_SHA256"
+            test "$(sed -n 's/^Number of signers: //p' <<< "$cert")" = 1
+            "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+            if [[ "$apk" == baseline/* ]]; then
+              grep -F "package: name='$PACKAGE_NAME' versionCode='52' versionName='1.2.0'" "$RUNNER_TEMP/badging.txt"
+              continue
+            fi
+            grep -F "package: name='$PACKAGE_NAME' versionCode='53' versionName='1.2.1-beta'" "$RUNNER_TEMP/badging.txt"
+            grep -Fx "sdkVersion:'26'" "$RUNNER_TEMP/badging.txt"
+            grep -Fx "targetSdkVersion:'36'" "$RUNNER_TEMP/badging.txt"
+            "$tools/aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/manifest.txt"
+            if grep -Fq 'androidx.activity.ComponentActivity' "$RUNNER_TEMP/manifest.txt"; then exit 1; fi
+            unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
+            actual=$(awk -F/ '$1 == "lib" && NF == 3 && $3 ~ /\.so$/ {print $2}' "$RUNNER_TEMP/apk-entries.txt" | LC_ALL=C sort -u)
+            expected=$(printf '%s\n' arm64-v8a armeabi-v7a x86 x86_64)
+            test "$actual" = "$expected"
+            while IFS= read -r abi; do
+              for library in libopentune_audio.so libquickjs.so; do
+                grep -Fx "lib/$abi/$library" "$RUNNER_TEMP/apk-entries.txt"
+              done
+            done <<< "$expected"
+          done
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+      - name: Verify in-place 52 to beta and beta to control on a disposable emulator
+        run: |
+          set -euo pipefail
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb install baseline/RLN-Music-Player-Global-v1.2.0-build52.apk
+          adb shell monkey -p "$PACKAGE_NAME" -c android.intent.category.LAUNCHER 1
+          sleep 5
+          adb shell am force-stop "$PACKAGE_NAME"
+          adb root
+          adb wait-for-device
+          test "$(adb shell id -u | tr -d '\r')" = 0
+          app_data="/data/user/0/$PACKAGE_NAME"
+          uid=$(adb shell stat -c %u "$app_data" | tr -d '\r')
+          case "$uid" in ''|*[!0-9]*) exit 1;; esac
+          adb shell "mkdir -p '$app_data/files' '$app_data/shared_prefs'; chown '$uid:$uid' '$app_data/files' '$app_data/shared_prefs'"
+          cat > "$RUNNER_TEMP/queue.json" <<'JSON'
+          {"songs":[{"videoId":"rlnQaTest01","title":"RLN QA","artist":"RLN"}],"index":0,"positionMs":2500}
+          JSON
+          cat > "$RUNNER_TEMP/library.json" <<'JSON'
+          {"playlists":[{"id":"rln-qa","name":"RLN QA","songs":[{"videoId":"rlnQaTest01","title":"RLN QA","artist":"RLN"}]}]}
+          JSON
+          cat > "$RUNNER_TEMP/history.json" <<'JSON'
+          [{"videoId":"rlnQaTest01","title":"RLN QA","artist":"RLN","playedAt":1760000000000,"listenedMs":10000}]
+          JSON
+          cat > "$RUNNER_TEMP/rln_upgrade_probe.xml" <<'XML'
+          <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+          <map><string name="marker">rln-52-to-53</string></map>
+          XML
+          files=(files/queue.json files/library.json files/history.json shared_prefs/rln_upgrade_probe.xml)
+          for file in "${files[@]}"; do
+            adb push "$RUNNER_TEMP/${file##*/}" "$app_data/$file"
+            adb shell "chown '$uid:$uid' '$app_data/$file'; chmod 600 '$app_data/$file'; restorecon '$app_data/$file'"
+          done
+          first=$(adb shell dumpsys package "$PACKAGE_NAME" | awk '/firstInstallTime=/ && !found++')
+          test -n "$first"
+          for mode in beta control; do
+            adb install -r "dist/RLN-Global-1.2.1-build53-$mode.apk"
+            grep -E 'versionCode=53([[:space:]]|$)' <<< "$(adb shell dumpsys package "$PACKAGE_NAME")"
+            test "$first" = "$(adb shell dumpsys package "$PACKAGE_NAME" | awk '/firstInstallTime=/ && !found++')"
+            test "$uid" = "$(adb shell stat -c %u "$app_data" | tr -d '\r')"
+            if [[ "$mode" == beta ]]; then
+              for file in "${files[@]}"; do
+                adb exec-out cat "$app_data/$file" | cmp "$RUNNER_TEMP/${file##*/}" -
+              done
+            fi
+            adb shell monkey -p "$PACKAGE_NAME" -c android.intent.category.LAUNCHER 1
+            sleep 5
+            adb shell pidof "$PACKAGE_NAME"
+            adb shell am force-stop "$PACKAGE_NAME"
+            adb exec-out cat "$app_data/files/queue.json" | jq -e '.songs[0].videoId == "rlnQaTest01" and .index == 0 and .positionMs == 2500'
+            adb exec-out cat "$app_data/files/library.json" | jq -e 'any(.playlists[]; .id == "rln-qa" and .songs[0].videoId == "rlnQaTest01")'
+            adb exec-out cat "$app_data/files/history.json" | jq -e 'any(.[]; .videoId == "rlnQaTest01" and .listenedMs == 10000)'
+            adb exec-out cat "$app_data/shared_prefs/rln_upgrade_probe.xml" | cmp "$RUNNER_TEMP/rln_upgrade_probe.xml" -
+          done
+      - name: Upload verified beta
+        uses: actions/upload-artifact@v4
+        with:
+          name: RLN-Global-1.2.1-build53-beta
+          path: |
+            dist/RLN-Global-1.2.1-build53-beta.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload verified control
+        uses: actions/upload-artifact@v4
+        with:
+          name: RLN-Global-1.2.1-build53-control
+          path: |
+            dist/RLN-Global-1.2.1-build53-control.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload JVM test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RLN-Beta-53-JVM-reports
+          path: |
+            source/core/build/test-results/
+            source/app/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Stop the test emulator
+        if: always()
+        run: adb emu kill || true
