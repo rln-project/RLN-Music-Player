@@ -212,7 +212,9 @@ jobs:
             return 1
           }
           test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
-          adb install baseline/RLN-Music-Player-Global-v1.2.0-build52.apk
+          # Start with permissions granted on the disposable emulator so the
+          # permission screen does not mask the app's launch after replacement.
+          adb install -g baseline/RLN-Music-Player-Global-v1.2.0-build52.apk
           echo "Launch official build 52 before preparing fixtures"
           verify_launch
           adb shell am force-stop "$PACKAGE_NAME"
