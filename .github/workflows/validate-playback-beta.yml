@@ -66,6 +66,8 @@ jobs:
             kill -0 "$emulator_pid"
             if [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then
               adb shell input keyevent 82
+              adb shell svc power stayon true
+              adb shell settings put system screen_off_timeout 2147483647
               exit 0
             fi
             sleep 3
@@ -191,10 +193,28 @@ jobs:
       - name: Verify in-place 52 to beta and beta to control on a disposable emulator
         run: |
           set -euo pipefail
+          trap 'status=$?; if (( status != 0 )); then adb logcat -b crash -d -t 180 || true; fi' EXIT
+          verify_launch() {
+            adb shell input keyevent KEYCODE_WAKEUP
+            adb shell wm dismiss-keyguard
+            local report
+            report=$(adb shell am start -W -n "$PACKAGE_NAME/com.opentune.MainActivity")
+            printf '%s\n' "$report"
+            grep -Fx 'Status: ok' <<< "$(tr -d '\r' <<< "$report")"
+            for attempt in {1..15}; do
+              if adb shell pidof "$PACKAGE_NAME"; then
+                sleep 3
+                adb shell pidof "$PACKAGE_NAME"
+                return
+              fi
+              sleep 1
+            done
+            return 1
+          }
           test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
           adb install baseline/RLN-Music-Player-Global-v1.2.0-build52.apk
-          adb shell monkey -p "$PACKAGE_NAME" -c android.intent.category.LAUNCHER 1
-          sleep 5
+          echo "Launch official build 52 before preparing fixtures"
+          verify_launch
           adb shell am force-stop "$PACKAGE_NAME"
           adb root
           adb wait-for-device
@@ -233,9 +253,8 @@ jobs:
                 adb exec-out cat "$app_data/$file" | cmp "$RUNNER_TEMP/${file##*/}" -
               done
             fi
-            adb shell monkey -p "$PACKAGE_NAME" -c android.intent.category.LAUNCHER 1
-            sleep 5
-            adb shell pidof "$PACKAGE_NAME"
+            echo "Launch installed build 53 ($mode)"
+            verify_launch
             adb shell am force-stop "$PACKAGE_NAME"
             adb exec-out cat "$app_data/files/queue.json" | jq -e '.songs[0].videoId == "rlnQaTest01" and .index == 0 and .positionMs == 2500'
             adb exec-out cat "$app_data/files/library.json" | jq -e 'any(.playlists[]; .id == "rln-qa" and .songs[0].videoId == "rlnQaTest01")'
