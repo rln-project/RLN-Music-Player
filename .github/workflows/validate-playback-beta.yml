@@ -5,6 +5,10 @@ on:
     branches: [feature/playback-performance]
     paths: [RLN-Music-Player-source.tar.gz, .github/workflows/validate-playback-beta.yml]
 
+concurrency:
+  group: rln-playback-experiment-54
+  cancel-in-progress: true
+
 permissions:
   contents: read
   actions: read
