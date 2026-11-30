@@ -1,4 +1,4 @@
-name: Validate signed RLN playback experiment 55
+name: Validate signed RLN playback experiment 56
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
     paths: [RLN-Music-Player-source.tar.gz, .github/workflows/validate-playback-beta.yml]
 
 concurrency:
-  group: rln-playback-experiment-55
+  group: rln-playback-experiment-56
   cancel-in-progress: true
 
 permissions:
@@ -28,6 +28,7 @@ jobs:
       - name: Extract source and record provenance
         run: |
           set -euo pipefail
+          git merge-base --is-ancestor f416112b5409c76a171debcaa1f33a420791a5c5 HEAD
           git merge-base --is-ancestor 09d85b1fd6f484b0d621eeadb0eeebb7ad4da545 HEAD
           git merge-base --is-ancestor 04e50b52b5b3050780eaab8aed0914340e38a02e HEAD
           git merge-base --is-ancestor 4655e4a3b40d2818e359807fb0c54abfe5805c4a HEAD
@@ -69,26 +70,79 @@ jobs:
           GRADLE
           for enabled in false true; do
             ./gradlew --no-daemon --init-script "$RUNNER_TEMP/compose-host-tests.gradle" \
-              -PrlnPlaybackBeta=true -PrlnEarlyFallback=false -PrlnExternalSourceOptimization=true -PrlnSourceResilience="$enabled" :core:test :app:test
+              -PrlnPlaybackBeta=true -PrlnEarlyFallback=false -PrlnExternalSourceOptimization=true -PrlnSourceResilience=true -PrlnFinalConsolidation="$enabled" :core:test :app:test
             mkdir -p "$RUNNER_TEMP/jvm-$enabled"
             cp -R core/build/test-results "$RUNNER_TEMP/jvm-$enabled/core"
             cp -R app/build/test-results "$RUNNER_TEMP/jvm-$enabled/app"
           done
       - name: Require release lint for both configurations
+        id: release_lint
         working-directory: source
         run: |
           set -euo pipefail
+          failed=0
           for enabled in false true; do
-            ./gradlew --no-daemon -PrlnPlaybackBeta=true -PrlnEarlyFallback=false \
-              -PrlnExternalSourceOptimization=true -PrlnSourceResilience="$enabled" :app:lintVitalRelease --stacktrace \
-              2>&1 | tee "$RUNNER_TEMP/release-lint-$enabled.log"
+            if ! ./gradlew --no-daemon -PrlnPlaybackBeta=true -PrlnEarlyFallback=false \
+              -PrlnExternalSourceOptimization=true -PrlnSourceResilience=true -PrlnFinalConsolidation="$enabled" :app:lintRelease --stacktrace \
+              2>&1 | tee "$RUNNER_TEMP/release-lint-$enabled.log"; then
+              failed=1
+            fi
+            report=app/build/reports/lint-results-release.txt
+            if test -f "$report"; then
+              cp "$report" "$RUNNER_TEMP/release-lint-$enabled-report.txt"
+              rm "$report"
+            fi
           done
-      - name: Upload release lint log
+          exit "$failed"
+      - name: Reproduce lint against Beta 55 if the required check fails
+        if: failure() && steps.release_lint.conclusion == 'failure'
+        run: |
+          set -euo pipefail
+          mkdir baseline-lint
+          git show f416112b5409c76a171debcaa1f33a420791a5c5:RLN-Music-Player-source.tar.gz | tar -xz -C baseline-lint
+          cd baseline-lint
+          status=0
+          ./gradlew --no-daemon -PrlnPlaybackBeta=true -PrlnEarlyFallback=false \
+            -PrlnExternalSourceOptimization=true -PrlnSourceResilience=true :app:lintRelease --stacktrace \
+            2>&1 | tee "$RUNNER_TEMP/release-lint-baseline55.log" || status=$?
+          if test -f app/build/reports/lint-results-release.txt; then
+            cp app/build/reports/lint-results-release.txt "$RUNNER_TEMP/release-lint-baseline55-report.txt"
+          fi
+          printf 'Beta 55 lint exit code: %s\n' "$status"
+          python3 - <<'PYTHON'
+          import os
+          import re
+          from pathlib import Path
+
+          reports = Path(os.environ["RUNNER_TEMP"])
+
+          def errors(variant):
+              report = reports / f"release-lint-{variant}-report.txt"
+              if not report.is_file():
+                  return None
+              return {re.sub(r"^.*?/(app|core)/src/", r"\1/src/", line)
+                      for line in report.read_text().splitlines() if ": Error:" in line}
+
+          baseline = errors("baseline55")
+          for variant in ("false", "true"):
+              current = errors(variant)
+              print(f"Final consolidation {variant}")
+              if baseline is None or current is None:
+                  print("Comparison unavailable. See release-lint logs for the failing task.")
+                  continue
+              print(f"Candidate: {len(current)} errors. Beta 55: {len(baseline)} errors.")
+              for line in sorted(current | baseline):
+                  source = "both" if line in current and line in baseline else ("candidate" if line in current else "Beta 55")
+                  print(f"[{source}] {line}")
+          PYTHON
+      - name: Upload release lint logs and reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RLN-Experiment-55-release-lint
-          path: ${{ runner.temp }}/release-lint-*.log
+          name: RLN-Experiment-56-release-lint
+          path: |
+            ${{ runner.temp }}/release-lint-*.log
+            ${{ runner.temp }}/release-lint-*-report.txt
           if-no-files-found: ignore
           retention-days: 30
       - name: Build signed beta and control
@@ -117,23 +171,24 @@ jobs:
             enabled=false
             if [[ "$mode" == beta ]]; then enabled=true; fi
             ./gradlew --no-daemon -PrlnPlaybackBeta=true -PrlnEarlyFallback=false \
-              -PrlnExternalSourceOptimization=true -PrlnSourceResilience="$enabled" :app:assembleRelease
+              -PrlnExternalSourceOptimization=true -PrlnSourceResilience=true -PrlnFinalConsolidation="$enabled" :app:assembleRelease
             config=core/build/generated/source/buildConfig/release/com/opentune/core/BuildConfig.java
             grep -F 'EARLY_FALLBACK = false;' "$config"
             grep -F 'EXTERNAL_SOURCE_OPTIMIZATION = true;' "$config"
-            grep -F "SOURCE_RESILIENCE = $enabled;" "$config"
-            cp app/build/outputs/apk/release/app-universal-release.apk "../dist/RLN-Global-1.2.3-build55-$mode.apk"
+            grep -F 'SOURCE_RESILIENCE = true;' "$config"
+            grep -F "FINAL_CONSOLIDATION = $enabled;" "$config"
+            cp app/build/outputs/apk/release/app-universal-release.apk "../dist/RLN-Global-1.2.4-build56-$mode.apk"
           done
-      - name: Obtain the signed Global build 54
+      - name: Obtain the signed Global build 55
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46420003640" --jq .head_sha)" = 09d85b1fd6f484b0d621eeadb0eeebb7ad4da545
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46488221594" --jq .head_sha)" = f416112b5409c76a171debcaa1f33a420791a5c5
           mkdir -p baseline
-          baseline_apk=baseline/RLN-Global-1.2.2-build54-beta.apk
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15381955696/zip" > "$baseline_apk"
-          printf '%s  %s\n' 03b0e8f17e9a19ab40df2c144f0a699a8e1d6f75ee5a1ba23945d2f01f39b424 "$baseline_apk" | sha256sum -c -
+          baseline_apk=baseline/RLN-Global-1.2.3-build55-beta.apk
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15413790068/zip" > "$baseline_apk"
+          printf '%s  %s\n' 7e595ccee3cbf52d6dc0ddd5c4e72ae5e3119bf656abfa6d254947bd63fa2198 "$baseline_apk" | sha256sum -c -
       - name: Verify certificate, package, versions and native libraries
         run: |
           set -euo pipefail
@@ -144,10 +199,10 @@ jobs:
             test "$(sed -n 's/^Number of signers: //p' <<< "$cert")" = 1
             "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
             if [[ "$apk" == baseline/* ]]; then
-              grep -F "package: name='$PACKAGE_NAME' versionCode='54' versionName='1.2.2-beta'" "$RUNNER_TEMP/badging.txt"
+              grep -F "package: name='$PACKAGE_NAME' versionCode='55' versionName='1.2.3-beta'" "$RUNNER_TEMP/badging.txt"
               continue
             fi
-            grep -F "package: name='$PACKAGE_NAME' versionCode='55' versionName='1.2.3-beta'" "$RUNNER_TEMP/badging.txt"
+            grep -F "package: name='$PACKAGE_NAME' versionCode='56' versionName='1.2.4-beta'" "$RUNNER_TEMP/badging.txt"
             grep -Fx "sdkVersion:'26'" "$RUNNER_TEMP/badging.txt"
             grep -Fx "targetSdkVersion:'36'" "$RUNNER_TEMP/badging.txt"
             "$tools/aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/manifest.txt"
@@ -191,7 +246,7 @@ jobs:
           done
           adb devices -l
           exit 1
-      - name: Verify in-place 54 to beta 55 and then control 55 on a disposable emulator
+      - name: Verify in-place 55 to beta 56 and then control 56 on a disposable emulator
         run: |
           set -euo pipefail
           trap 'status=$?; if (( status != 0 )); then adb logcat -b crash -d -t 180 || true; fi' EXIT
@@ -215,8 +270,8 @@ jobs:
           test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
           # Start with permissions granted on the disposable emulator so the
           # permission screen does not mask the app's launch after replacement.
-          adb install -g baseline/RLN-Global-1.2.2-build54-beta.apk
-          echo "Launch signed Global build 54 before preparing fixtures"
+          adb install -g baseline/RLN-Global-1.2.3-build55-beta.apk
+          echo "Launch signed Global build 55 before preparing fixtures"
           verify_launch
           adb shell am force-stop "$PACKAGE_NAME"
           adb root
@@ -237,7 +292,7 @@ jobs:
           JSON
           cat > "$RUNNER_TEMP/rln_upgrade_probe.xml" <<'XML'
           <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-          <map><string name="marker">rln-54-to-55</string></map>
+          <map><string name="marker">rln-55-to-56</string></map>
           XML
           files=(files/queue.json files/library.json files/history.json shared_prefs/rln_upgrade_probe.xml)
           for file in "${files[@]}"; do
@@ -247,8 +302,8 @@ jobs:
           first=$(adb shell dumpsys package "$PACKAGE_NAME" | awk '/firstInstallTime=/ && !found++')
           test -n "$first"
           for mode in beta control; do
-            adb install -r "dist/RLN-Global-1.2.3-build55-$mode.apk"
-            grep -E 'versionCode=55([[:space:]]|$)' <<< "$(adb shell dumpsys package "$PACKAGE_NAME")"
+            adb install -r "dist/RLN-Global-1.2.4-build56-$mode.apk"
+            grep -E 'versionCode=56([[:space:]]|$)' <<< "$(adb shell dumpsys package "$PACKAGE_NAME")"
             test "$first" = "$(adb shell dumpsys package "$PACKAGE_NAME" | awk '/firstInstallTime=/ && !found++')"
             test "$uid" = "$(adb shell stat -c %u "$app_data" | tr -d '\r')"
             if [[ "$mode" == beta ]]; then
@@ -256,7 +311,7 @@ jobs:
                 adb exec-out cat "$app_data/$file" | cmp "$RUNNER_TEMP/${file##*/}" -
               done
             fi
-            echo "Launch installed build 55 ($mode)"
+            echo "Launch installed build 56 ($mode)"
             verify_launch
             adb shell am force-stop "$PACKAGE_NAME"
             adb exec-out cat "$app_data/files/queue.json" | jq -e '.songs[0].videoId == "rlnQaTest01" and .index == 0 and .positionMs == 2500'
@@ -267,14 +322,14 @@ jobs:
       - name: Upload verified beta APK
         uses: actions/upload-artifact@v7
         with:
-          path: dist/RLN-Global-1.2.3-build55-beta.apk
+          path: dist/RLN-Global-1.2.4-build56-beta.apk
           archive: false
           if-no-files-found: error
           retention-days: 30
       - name: Upload verified control APK
         uses: actions/upload-artifact@v7
         with:
-          path: dist/RLN-Global-1.2.3-build55-control.apk
+          path: dist/RLN-Global-1.2.4-build56-control.apk
           archive: false
           if-no-files-found: error
           retention-days: 30
@@ -289,7 +344,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RLN-Experiment-55-JVM-reports
+          name: RLN-Experiment-56-JVM-reports
           path: |
             ${{ runner.temp }}/jvm-*/
           if-no-files-found: ignore
