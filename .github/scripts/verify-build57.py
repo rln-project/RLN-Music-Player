@@ -137,15 +137,23 @@ def ui_tree():
         return None
 
 
-def ui_element(labels, tree):
+def ui_element(labels, tree, *, actionable=False):
     if tree is None:
         return None
     wanted = {label.casefold() for label in labels}
+    parents = {child: parent for parent in tree.iter() for child in parent} if actionable else {}
     for node in tree.iter("node"):
         values = (node.get("text", "").strip(), node.get("content-desc", "").strip())
         if not any(value.casefold() in wanted for value in values):
             continue
-        coords = [int(value) for value in re.findall(r"\d+", node.get("bounds", ""))]
+        target = node
+        if actionable:
+            # Compose frequently exposes the label on a child of the clickable Surface.
+            while target is not None and (target.get("clickable") != "true" or target.get("enabled") == "false"):
+                target = parents.get(target)
+            if target is None:
+                continue
+        coords = [int(value) for value in re.findall(r"\d+", target.get("bounds", ""))]
         if len(coords) == 4 and coords[0] < coords[2] and coords[1] < coords[3]:
             return ((coords[0] + coords[2]) // 2, (coords[1] + coords[3]) // 2)
     return None
@@ -156,14 +164,55 @@ def tap_point(point):
 
 
 def tap(*labels):
-    tap_point(wait_for(lambda: ui_element(labels, ui_tree()), "/".join(labels)))
+    def point():
+        tree = ui_tree()
+        return ui_element(labels, tree, actionable=True) or ui_element(labels, tree)
+
+    tap_point(wait_for(point, "/".join(labels)))
+
+
+def save_navigation_evidence(tree, stage):
+    folder = Path(os.environ["RUNNER_TEMP"]) / "rln-57-ui-gate"
+    folder.mkdir(exist_ok=True)
+    name = f"{time.monotonic_ns()}-{stage}"
+    if tree is not None:
+        ET.ElementTree(tree).write(folder / (name + ".xml"), encoding="utf-8", xml_declaration=True)
+    with (folder / (name + ".png")).open("wb") as screenshot:
+        subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=screenshot, timeout=10, check=True)
+
+
+def open_settings_menu():
+    # The transient offline banner can move the app header between an XML
+    # dump and input injection. Re-observe the target and the actual navigation
+    # result, even if a tap arrives during another layout shift.
+    previous = None
+    deadline = time.monotonic() + 55
+    while time.monotonic() < deadline:
+        tree = ui_tree()
+        if ui_element(("Search settings",), tree):
+            save_navigation_evidence(tree, "settings-open")
+            return
+        target = "Settings"
+        point = ui_element((target,), tree, actionable=True)
+        if point is None:
+            target = "Account and settings"
+            point = ui_element((target,), tree, actionable=True)
+        current = (target, point)
+        if point is not None and current == previous:
+            print(f"Settings navigation tap {target} at {point}", flush=True)
+            tap_point(point)
+            previous = None
+        else:
+            previous = current
+        time.sleep(0.35)
+    save_navigation_evidence(ui_tree(), "settings-timeout")
+    raise AssertionError("Timed out navigating from Home to the searchable Settings screen")
 
 
 def open_setting(title):
     adb("shell", "am", "force-stop", PACKAGE)
     verify_launch()
-    tap("Account and settings")
-    tap("Settings")
+    open_settings_menu()
     tap("Search settings")
     adb("shell", "input", "text", title.replace(" ", "%s"))
     tap(title)
