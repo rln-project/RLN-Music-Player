@@ -1,0 +1,73 @@
+name: Diagnose Global 57 account navigation
+
+on:
+  push:
+    branches: [feature/playback-performance]
+    paths: [.github/workflows/diagnose-playback57.yml, .github/scripts/diagnose-build57-ui.py]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  control-56:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PACKAGE_NAME: com.rln.musicplayer
+      ANDROID_SERIAL: emulator-5554
+    steps:
+      - uses: actions/checkout@v4
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools emulator system-images;android-35;google_apis;x86_64
+      - name: Retrieve the verified Control 56 APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir baseline
+          file=baseline/RLN-Global-1.2.4-build56-control.apk
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15429186839/zip" > "$file"
+          echo "2c1c50b495362dcbe30a2592e07315f765acc5acaf2b3154f61a2e7a031769a6  $file" | sha256sum -c -
+      - name: Start the upgrade test emulator
+        run: |
+          set -euo pipefail
+          sudo chmod a+rw /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/rln-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd --force --name rln-upgrade \
+            --package 'system-images;android-35;google_apis;x86_64' --path "$ANDROID_AVD_HOME/rln-upgrade.avd"
+          avdmanager list avd
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx rln-upgrade
+          log="$RUNNER_TEMP/emulator.log"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd rln-upgrade -port 5554 -accel on -no-window -noaudio -no-boot-anim -no-snapshot -camera-back none -gpu swiftshader > "$log" 2>&1 </dev/null &
+          emulator_pid=$!
+          trap 'status=$?; if (( status != 0 )); then tail -100 "$log" || true; fi' EXIT
+          adb start-server
+          for attempt in {1..100}; do
+            kill -0 "$emulator_pid"
+            if [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then
+              adb shell input keyevent 82
+              adb shell svc power stayon true
+              adb shell settings put system screen_off_timeout 2147483647
+              exit 0
+            fi
+            sleep 3
+          done
+          adb devices -l
+          exit 1
+      - name: Capture the account-menu tap and its window
+        run: python3 .github/scripts/diagnose-build57-ui.py
+      - name: Upload screenshots and UI hierarchies
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RLN-57-Control56-UI-diagnostics
+          path: ${{ runner.temp }}/rln-57-ui-diagnostics/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Stop the disposable emulator
+        if: always()
+        run: adb emu kill || true
