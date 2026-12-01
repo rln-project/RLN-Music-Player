@@ -1,0 +1,282 @@
+"""Verify installed signed builds with synthetic data on an isolated Android emulator."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+PACKAGE = os.environ["PACKAGE_NAME"]
+APP_DATA = f"/data/user/0/{PACKAGE}"
+DOWNLOADS = "/sdcard/Download"
+LEGACY_BACKUP = "opentune-backup.json"
+BACKUP = "RLN-Music-Player-backup.json"
+TEMP = Path(os.environ["RUNNER_TEMP"]) / "rln-57-device"
+TEMP.mkdir(exist_ok=True)
+DATA_FILES = (
+    "files/queue.json",
+    "files/library.json",
+    "files/history.json",
+    "shared_prefs/settings.xml",
+    "shared_prefs/rln_upgrade_probe.xml",
+)
+
+
+def adb(*args, check=True, timeout=30):
+    """Run ADB with its runner-selected serial."""
+    return subprocess.run(
+        ("adb", *args), check=check, timeout=timeout, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    ).stdout.replace("\r", "")
+
+
+def verify_launch():
+    adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+    adb("shell", "wm", "dismiss-keyguard")
+    result = adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/com.opentune.MainActivity")
+    assert re.search(r"^Status: ok$", result, re.M), result
+    for _ in range(15):
+        if adb("shell", "pidof", PACKAGE, check=False).strip().isdigit():
+            return
+        time.sleep(1)
+    raise AssertionError("The installed app did not remain running")
+
+
+def first_install():
+    dump = adb("shell", "dumpsys", "package", PACKAGE)
+    result = re.search(r"^\s*firstInstallTime=(.+)$", dump, re.M)
+    assert result, "The package has no first install time"
+    return result[1]
+
+
+def uid():
+    value = adb("shell", "stat", "-c", "%u", APP_DATA).strip()
+    assert value.isdigit(), f"Unexpected application owner {value!r}"
+    return value
+
+
+def fixture(marker):
+    song = {"videoId": "rlnQaTest01", "title": f"RLN QA {marker}", "artist": "RLN"}
+    return {
+        "files/queue.json": {"songs": [song], "index": 0, "positionMs": 2500},
+        "files/library.json": {"playlists": [{"id": f"rln-{marker}", "name": f"RLN {marker}", "songs": [song]}]},
+        "files/history.json": [dict(song, playedAt=1760000000000, listenedMs=10000 if marker == "retained" else 14000)],
+        "shared_prefs/settings.xml": {
+            "ui": {"welcome": "SEEN", "liteChecked": True, "reduceAnimation": True},
+            "playback": {"autoplay": marker == "legacy"},
+        },
+        "shared_prefs/rln_upgrade_probe.xml": marker,
+    }
+
+
+def seed(data):
+    adb("shell", "am", "force-stop", PACKAGE)
+    owner = uid()
+    adb("shell", f"mkdir -p '{APP_DATA}/files' '{APP_DATA}/shared_prefs'; "
+        f"chown '{owner}:{owner}' '{APP_DATA}/files' '{APP_DATA}/shared_prefs'")
+    for path, model in data.items():
+        local = TEMP / Path(path).name
+        if path.endswith(".xml"):
+            root = ET.Element("map")
+            key = "state_v2" if path.endswith("settings.xml") else "marker"
+            ET.SubElement(root, "string", name=key).text = json.dumps(model) if key == "state_v2" else model
+            ET.ElementTree(root).write(local, encoding="utf-8", xml_declaration=True)
+        else:
+            local.write_text(json.dumps(model))
+        adb("push", str(local), f"{APP_DATA}/{path}")
+        adb("shell", f"chown '{owner}:{owner}' '{APP_DATA}/{path}'; "
+            f"chmod 600 '{APP_DATA}/{path}'; restorecon '{APP_DATA}/{path}'")
+
+
+def read_state(path):
+    raw = adb("exec-out", "cat", f"{APP_DATA}/{path}")
+    if path.endswith("settings.xml"):
+        return json.loads(ET.fromstring(raw).findtext("string[@name='state_v2']"))
+    if path.endswith(".xml"):
+        return ET.fromstring(raw).findtext("string[@name='marker']")
+    return json.loads(raw)
+
+
+def assert_data(data):
+    def assert_subset(actual, expected):
+        if isinstance(expected, dict):
+            for key, value in expected.items():
+                assert key in actual, f"Missing field {key}"
+                assert_subset(actual[key], value)
+        elif isinstance(expected, list):
+            assert len(actual) == len(expected), (actual, expected)
+            for value, expected_value in zip(actual, expected):
+                assert_subset(value, expected_value)
+        else:
+            assert actual == expected, (actual, expected)
+
+    for path in DATA_FILES:
+        assert_subset(read_state(path), data[path])
+
+
+def wait_for(predicate, description, seconds=45):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result is not None and result is not False:
+            return result
+        time.sleep(0.7)
+    raise AssertionError(f"Timed out waiting for {description}")
+
+
+def ui_tree():
+    try:
+        # Removing the previous dump prevents matching a stale window after a timeout.
+        adb("shell", "rm", "-f", "/data/local/tmp/rln-57-ui.xml")
+        adb("shell", "uiautomator", "dump", "/data/local/tmp/rln-57-ui.xml", timeout=15)
+        dump = adb("exec-out", "cat", "/data/local/tmp/rln-57-ui.xml", timeout=5)
+        (TEMP / "latest-ui.xml").write_text(dump)
+        return ET.fromstring(dump)
+    except (subprocess.SubprocessError, ET.ParseError):
+        return None
+
+
+def ui_element(labels, tree):
+    if tree is None:
+        return None
+    wanted = {label.casefold() for label in labels}
+    for node in tree.iter("node"):
+        values = (node.get("text", "").strip(), node.get("content-desc", "").strip())
+        if not any(value.casefold() in wanted for value in values):
+            continue
+        coords = [int(value) for value in re.findall(r"\d+", node.get("bounds", ""))]
+        if len(coords) == 4 and coords[0] < coords[2] and coords[1] < coords[3]:
+            return ((coords[0] + coords[2]) // 2, (coords[1] + coords[3]) // 2)
+    return None
+
+
+def tap_point(point):
+    adb("shell", "input", "tap", *map(str, point))
+
+
+def tap(*labels):
+    tap_point(wait_for(lambda: ui_element(labels, ui_tree()), "/".join(labels)))
+
+
+def open_setting(title):
+    adb("shell", "am", "force-stop", PACKAGE)
+    verify_launch()
+    tap("Account and settings")
+    tap("Settings")
+    tap("Search settings")
+    adb("shell", "input", "text", title.replace(" ", "%s"))
+    tap(title)
+
+
+def documents_tree():
+    tree = ui_tree()
+    if tree is not None and any(node.get("package", "").endswith(".documentsui") for node in tree.iter("node")):
+        return tree
+    return None
+
+
+def open_downloads_if_needed():
+    tree = wait_for(documents_tree, "Android document picker")
+    if ui_element(("Downloads",), tree):
+        return
+    root = ui_element(("Show roots", "Open navigation drawer"), tree)
+    if root:
+        tap_point(root)
+        tap("Downloads")
+
+
+def read_backup(name):
+    result = adb("exec-out", "cat", f"{DOWNLOADS}/{name}", check=False)
+    try:
+        doc = json.loads(result)
+    except json.JSONDecodeError:
+        return None
+    assert doc["version"] == 1 and doc["app"] == "RLN Music Player", doc
+    assert set(doc) >= {"settings", "history", "library"}, doc
+    return doc
+
+
+def export_backup(name, marker):
+    adb("shell", "rm", "-f", f"{DOWNLOADS}/{name}")
+    open_setting("Export data")
+    wait_for(lambda: ui_element((name,), ui_tree()), f"document name {name}")
+    open_downloads_if_needed()
+    tap("Save")
+    doc = wait_for(lambda: read_backup(name), f"saved backup {name}")
+    assert doc["settings"]["playback"]["autoplay"] is (marker == "legacy")
+    assert f"rln-{marker}" in {p["id"] for p in doc["library"]["playlists"]}
+    assert any(h["listenedMs"] == (14000 if marker == "legacy" else 10000) for h in doc["history"])
+    return doc
+
+
+def verify_backup():
+    export_backup(BACKUP, "retained")
+    open_setting("Import data")
+    tree = wait_for(documents_tree, "Android import picker")
+    if not ui_element((LEGACY_BACKUP,), tree):
+        open_downloads_if_needed()
+    tap(LEGACY_BACKUP)
+    # Check that the signed app persisted the imported preferences, playlist and history,
+    # distinct from the fixtures used for the in-place upgrade checks.
+    wait_for(
+        lambda: any(entry["id"] == "rln-legacy" for entry in read_state("files/library.json")["playlists"])
+        and any(entry["listenedMs"] == 14000 for entry in read_state("files/history.json"))
+        and read_state("shared_prefs/settings.xml")["playback"]["autoplay"] is True,
+        "persisted legacy settings, playlist and history",
+    )
+    print("New backup filename and import of a backup exported by signed build 56 verified", flush=True)
+
+
+def apk(version, mode):
+    if version == 56:
+        return f"baseline/RLN-Global-1.2.4-build56-{mode}.apk"
+    return f"dist/RLN-Global-1.2.5-build57-{mode}.apk"
+
+
+def verify_install_matrix():
+    adb("root")
+    adb("wait-for-device")
+    assert adb("shell", "id", "-u").strip() == "0", "Use a disposable root-capable emulator"
+    adb("shell", "cmd", "connectivity", "airplane-mode", "enable")
+    adb("shell", "settings", "put", "global", "window_animation_scale", "0")
+    adb("shell", "settings", "put", "global", "transition_animation_scale", "0")
+    adb("shell", "settings", "put", "global", "animator_duration_scale", "0")
+    for start in ("control", "beta"):
+        for target in ("control", "beta"):
+            # Fresh sandbox between the four paths; every replacement within a path is -r.
+            if adb("shell", "pm", "path", PACKAGE, check=False).startswith("package:"):
+                assert "Success" in adb("uninstall", PACKAGE)
+            assert "Success" in adb("install", "-g", apk(56, start), timeout=90)
+            verify_launch()
+            seed(fixture("legacy"))
+            export_backup(LEGACY_BACKUP, "legacy")
+            retained = fixture("retained")
+            seed(retained)
+            installed_at, owner = first_install(), uid()
+            opposite = "beta" if target == "control" else "control"
+            for mode in (target, opposite):
+                adb("shell", "am", "force-stop", PACKAGE)
+                assert "Success" in adb("install", "-r", apk(57, mode), timeout=90)
+                dump = adb("shell", "dumpsys", "package", PACKAGE)
+                assert re.search(r"\bversionCode=57\b", dump), "Android did not install build 57"
+                assert first_install() == installed_at
+                assert uid() == owner
+                assert_data(retained)
+                verify_launch()
+                adb("shell", "am", "force-stop", PACKAGE)
+                assert_data(retained)
+                print(f"{start} 56 → {target} 57, installed {mode} 57 with data preserved", flush=True)
+            verify_backup()
+
+
+if __name__ == "__main__":
+    try:
+        verify_install_matrix()
+    except Exception:
+        tree = ui_tree()
+        if tree is not None:
+            labels = [node.get("text") or node.get("content-desc") for node in tree.iter("node")]
+            print("Visible UI labels:", [label for label in labels if label])
+        print(adb("logcat", "-b", "crash", "-d", "-t", "100", check=False))
+        raise
