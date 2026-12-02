@@ -1,9 +1,12 @@
 """Verify installed signed builds with synthetic data on an isolated Android emulator."""
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 
@@ -214,6 +217,15 @@ def open_setting(title):
     verify_launch()
     open_settings_menu()
     tap("Search settings")
+
+    def search_focused():
+        tree = ui_tree()
+        return tree is not None and any(
+            node.get("package") == PACKAGE and node.get("focused") == "true"
+            and node.get("class") == "android.widget.EditText" for node in tree.iter("node")
+        )
+
+    wait_for(search_focused, "focus in Settings search", seconds=15)
     adb("shell", "input", "text", title.replace(" ", "%s"))
     tap(title)
 
@@ -283,7 +295,7 @@ def apk(version, mode):
     return f"dist/RLN-Global-1.2.5-build57-{mode}.apk"
 
 
-def verify_install_matrix():
+def verify_install_matrix(probe):
     adb("root")
     adb("wait-for-device")
     assert adb("shell", "id", "-u").strip() == "0", "Use a disposable root-capable emulator"
@@ -293,18 +305,25 @@ def verify_install_matrix():
     adb("shell", "settings", "put", "global", "animator_duration_scale", "0")
     for start in ("control", "beta"):
         for target in ("control", "beta"):
+            probe.event("matrix path", source=f"{start} 56", target=f"{target} 57")
+            print(f"Starting {start} 56 → {target} 57", flush=True)
             # Fresh sandbox between the four paths; every replacement within a path is -r.
             if adb("shell", "pm", "path", PACKAGE, check=False).startswith("package:"):
                 assert "Success" in adb("uninstall", PACKAGE)
             assert "Success" in adb("install", "-g", apk(56, start), timeout=90)
             verify_launch()
             seed(fixture("legacy"))
+            probe.event("export legacy backup", variant=f"{start} 56")
             export_backup(LEGACY_BACKUP, "legacy")
+            print(f"{start} 56 exported and verified {LEGACY_BACKUP}", flush=True)
             retained = fixture("retained")
             seed(retained)
             installed_at, owner = first_install(), uid()
             opposite = "beta" if target == "control" else "control"
+            previous = f"{start} 56"
             for mode in (target, opposite):
+                replacement = f"{mode} 57"
+                probe.event("replace APK in place", source=previous, target=replacement)
                 adb("shell", "am", "force-stop", PACKAGE)
                 assert "Success" in adb("install", "-r", apk(57, mode), timeout=90)
                 dump = adb("shell", "dumpsys", "package", PACKAGE)
@@ -315,17 +334,38 @@ def verify_install_matrix():
                 verify_launch()
                 adb("shell", "am", "force-stop", PACKAGE)
                 assert_data(retained)
-                print(f"{start} 56 → {target} 57, installed {mode} 57 with data preserved", flush=True)
+                print(f"{previous} → {replacement} with data preserved", flush=True)
+                previous = replacement
+            probe.event("verify named export and legacy restore", variant=previous)
             verify_backup()
+            probe.event("matrix path passed", source=f"{start} 56", target=f"{target} 57")
+            print(f"Completed {start} 56 → {target} 57 including variant replacement and backup roundtrip", flush=True)
+
+
+def verify_with_evidence():
+    diagnostics = runpy.run_path(str(Path(__file__).with_name("diagnose-build57-ui.py")))
+    driver = sys.modules[__name__]
+    probe = diagnostics["Probe"](driver, TEMP.parent / "rln-57-ui-gate")
+    raw_tree = driver.ui_tree
+
+    def observed_tree():
+        tree = raw_tree()
+        # The probe redacts its copy. Keep the document-picker labels for the test.
+        probe.tree = lambda: deepcopy(tree)
+        probe.observe_tree()
+        return tree
+
+    driver.adb = probe.traced_adb
+    driver.ui_tree = observed_tree
+    driver.save_navigation_evidence = probe.finish_navigation
+    try:
+        verify_install_matrix(probe)
+    except Exception as error:
+        probe.event("matrix failed", error=type(error).__name__)
+        raise
+    finally:
+        probe.collect()
 
 
 if __name__ == "__main__":
-    try:
-        verify_install_matrix()
-    except Exception:
-        tree = ui_tree()
-        if tree is not None:
-            labels = [node.get("text") or node.get("content-desc") for node in tree.iter("node")]
-            print("Visible UI labels:", [label for label in labels if label])
-        print(adb("logcat", "-b", "crash", "-d", "-t", "100", check=False))
-        raise
+    verify_with_evidence()
