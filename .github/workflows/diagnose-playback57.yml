@@ -1,4 +1,4 @@
-name: Diagnose Global 57 account navigation
+name: Diagnose Control 56 Settings ANR
 
 on:
   push:
@@ -58,13 +58,13 @@ jobs:
           done
           adb devices -l
           exit 1
-      - name: Capture the account-menu tap and its window
+      - name: Reproduce Control 56 Settings and capture ANR evidence
         run: python3 .github/scripts/diagnose-build57-ui.py
-      - name: Upload screenshots and UI hierarchies
+      - name: Upload sanitized UI and ANR evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RLN-57-Control56-UI-diagnostics
+          name: RLN-57-Control56-Settings-ANR
           path: ${{ runner.temp }}/rln-57-ui-diagnostics/
           if-no-files-found: error
           retention-days: 7
