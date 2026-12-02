@@ -1,12 +1,12 @@
-name: Validate signed RLN playback experiment 57
+name: Validate signed RLN playback experiment 58
 
 on:
   push:
     branches: [feature/playback-performance]
-    paths: [RLN-Music-Player-source.tar.gz, .github/workflows/validate-playback-beta.yml, .github/scripts/verify-build57.py]
+    paths: [RLN-Music-Player-source.tar.gz, .github/workflows/validate-playback-beta.yml, .github/scripts/verify-build58.py]
 
 concurrency:
-  group: rln-playback-experiment-57
+  group: rln-playback-experiment-58
   cancel-in-progress: true
 
 permissions:
@@ -38,7 +38,7 @@ jobs:
           done
           mkdir source
           tar -xzf RLN-Music-Player-source.tar.gz -C source
-          echo '59520c7e014e1714effbf22a1f9f72ac0501a80e42e8cc458ddd212629b0ac35  RLN-Music-Player-source.tar.gz' | sha256sum -c -
+          echo '63c27233f3d6565ea216a72525075f135364d9970e1f70a825751649fd473974  RLN-Music-Player-source.tar.gz' | sha256sum -c -
           git rev-parse HEAD
       - uses: actions/setup-java@v4
         with:
@@ -55,84 +55,7 @@ jobs:
           test -f "$ANDROID_HOME/platforms/android-37.0/android.jar"
           test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Confirm reusable JVM and Release results for automation-only changes
-        id: validated_results
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PYTHON'
-          import json
-          import os
-          from pathlib import Path
-          import re
-          import subprocess
-
-          baseline = "7b0e5d6941240c15f38824697a1ec31ec06a2441"
-          run_id = 46829201796
-          workflow = ".github/workflows/validate-playback-beta.yml"
-          archive = "RLN-Music-Player-source.tar.gz"
-          approved_changes = {workflow, ".github/scripts/verify-build57.py"}
-          prior_steps = {
-              "Extract source and record provenance",
-              "Check the SDK used by the build",
-              "Run all JVM tests",
-              "Require the Release privacy regression checks in Control and Beta",
-              "Require release lint for both configurations",
-              "Build signed beta and control",
-              "Verify certificate, package, versions and native libraries",
-          }
-          reports = {
-              15581455634: "sha256:b3b728fba0c13aebe912e061c0ff7971be10c1765ba1183d66c82d73542de0d5",
-              15580471514: "sha256:b839dbdd28c28beccc52950b218b0518312356d1a13f3bbbb134a7e7b636c4e5",
-          }
-
-          def output(*args):
-              return subprocess.check_output(args, text=True).strip()
-
-          def blocks(text):
-              parts = re.split(r"(?m)^      - name: (.+)\n", text)
-              return {"header": parts[0], **dict(zip(parts[1::2], parts[2::2]))}
-
-          def reusable():
-              changed = set(output("git", "diff", "--name-only", baseline, "HEAD").splitlines())
-              if changed - approved_changes:
-                  return False
-              if output("git", "rev-parse", f"{baseline}:{archive}") != output("git", "rev-parse", f"HEAD:{archive}"):
-                  return False
-              old = blocks(output("git", "show", f"{baseline}:{workflow}"))
-              new = blocks(Path(workflow).read_text().strip())
-              guard = "        if: steps.validated_results.outputs.reuse != 'true'\n"
-              for name in prior_steps | {"header"}:
-                  if old.get(name) != new.get(name, "").removeprefix(guard):
-                      return False
-              repo = f"repos/{os.environ['GITHUB_REPOSITORY']}"
-              run = json.loads(output("gh", "api", f"{repo}/actions/runs/{run_id}/attempts/1"))
-              if run["head_sha"] != baseline or run["path"] != workflow or run["status"] != "completed":
-                  return False
-              jobs = json.loads(output("gh", "api", f"{repo}/actions/runs/{run_id}/attempts/1/jobs"))["jobs"]
-              passed = {step["name"] for job in jobs if job["name"] == "global"
-                        for step in job["steps"] if step["conclusion"] == "success"}
-              if not prior_steps.issubset(passed):
-                  return False
-              artifacts = json.loads(output("gh", "api", f"{repo}/actions/runs/{run_id}/artifacts"))["artifacts"]
-              available = {item["id"]: item["digest"] for item in artifacts if not item["expired"]}
-              return all(available.get(item) == digest for item, digest in reports.items())
-
-          try:
-              reuse = reusable()
-          except (KeyError, ValueError, subprocess.SubprocessError):
-              reuse = False
-          if reuse:
-              print(f"Reusing JVM, Release privacy and lint results from run {run_id}, commit {baseline}.")
-              print("The prior run did not retain signed APKs. This run will rebuild both variants.")
-          else:
-              print("Could not establish matching prior results. The JVM and Release gates will run.")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print(f"reuse={str(reuse).lower()}", file=out)
-          PYTHON
       - name: Run all JVM tests
-        if: steps.validated_results.outputs.reuse != 'true'
         working-directory: source
         run: |
           set -euo pipefail
@@ -148,14 +71,13 @@ jobs:
           }
           GRADLE
           for enabled in false true; do
-            ./gradlew --no-daemon --init-script "$RUNNER_TEMP/compose-host-tests.gradle" \
+            ./gradlew --no-build-cache --no-daemon --init-script "$RUNNER_TEMP/compose-host-tests.gradle" \
               -PrlnPlaybackBeta=true -PrlnEarlyFallback=false -PrlnExternalSourceOptimization=true -PrlnSourceResilience=true -PrlnFinalConsolidation=true -PrlnResolutionOwnership="$enabled" :core:test :app:test
             mkdir -p "$RUNNER_TEMP/jvm-$enabled"
             cp -R core/build/test-results "$RUNNER_TEMP/jvm-$enabled/core"
             cp -R app/build/test-results "$RUNNER_TEMP/jvm-$enabled/app"
           done
       - name: Require the Release privacy regression checks in Control and Beta
-        if: steps.validated_results.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           python3 - <<'PYTHON'
@@ -164,6 +86,7 @@ jobs:
           import xml.etree.ElementTree as ET
 
           gates = {
+              "com.opentune.data.video.MusicVideoProviderTest": {"videoDiagnosticsOmitTransportCredentials"},
               "com.opentune.data.DiagnosticRedactorTest": {
                   "masksCredentialsAcrossHeaderJsonAndQueryFormats",
                   "redactsOpaqueAndMultilinePayloadsAndKeepsSafeDiagnostics",
@@ -192,14 +115,13 @@ jobs:
               print(f"Release privacy passed with rlnResolutionOwnership={enabled}")
           PYTHON
       - name: Require release lint for both configurations
-        if: steps.validated_results.outputs.reuse != 'true'
         id: release_lint
         working-directory: source
         run: |
           set -euo pipefail
           failed=0
           for enabled in false true; do
-            if ! ./gradlew --no-daemon -PrlnPlaybackBeta=true -PrlnEarlyFallback=false \
+            if ! ./gradlew --no-build-cache --no-daemon -PrlnPlaybackBeta=true -PrlnEarlyFallback=false \
               -PrlnExternalSourceOptimization=true -PrlnSourceResilience=true -PrlnFinalConsolidation=true -PrlnResolutionOwnership="$enabled" :app:lintRelease --stacktrace \
               2>&1 | tee "$RUNNER_TEMP/release-lint-$enabled.log"; then
               failed=1
@@ -253,10 +175,10 @@ jobs:
                   print(f"[{source}] {line}")
           PYTHON
       - name: Upload release lint logs and reports
-        if: always() && steps.validated_results.outputs.reuse != 'true'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RLN-Experiment-57-release-lint
+          name: RLN-Experiment-58-release-lint
           path: |
             ${{ runner.temp }}/release-lint-*.log
             ${{ runner.temp }}/release-lint-*-report.txt
@@ -295,24 +217,24 @@ jobs:
             grep -F 'SOURCE_RESILIENCE = true;' "$config"
             grep -F 'FINAL_CONSOLIDATION = true;' "$config"
             grep -F "RESOLUTION_OWNERSHIP = $enabled;" "$config"
-            grep -F 'VERSION_CODE = 57;' "$config"
-            grep -F 'VERSION_NAME = "1.2.5-beta";' "$config"
-            cp app/build/outputs/apk/release/app-universal-release.apk "../dist/RLN-Global-1.2.5-build57-$mode.apk"
+            grep -F 'VERSION_CODE = 58;' "$config"
+            grep -F 'VERSION_NAME = "1.2.6-beta";' "$config"
+            cp app/build/outputs/apk/release/app-universal-release.apk "../dist/RLN-Global-1.2.6-build58-$mode.apk"
           done
-      - name: Obtain both signed Global build 56 baselines
+      - name: Obtain both signed Global build 57 baselines
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46519649675" --jq .head_sha)" = 5b1341dc78ac54383b3fdc29d5a424de06074ea9
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46846123352" --jq .head_sha)" = 9fb808d7d6ff80c9a02157a63a299ee708bedb27
           mkdir -p baseline
           baselines=(
-            control:15429186839:2c1c50b495362dcbe30a2592e07315f765acc5acaf2b3154f61a2e7a031769a6
-            beta:15429181855:28215cb954f9221d806ee38b681ec33dff343d73487c42e05b804a725a3ed0c4
+            control:15587603447:b377c266982722ce81643dee16ddb979af332b30dce060ac2d7f76b0a430284e
+            beta:15588406321:3e8358c44d2bca747545f93a58c727b1c30c001ae976a6ab27d1719bd31dadd4
           )
           for spec in "${baselines[@]}"; do
             IFS=: read -r mode id digest <<< "$spec"
-            filename="RLN-Global-1.2.4-build56-$mode.apk"
+            filename="RLN-Global-1.2.5-build57-$mode.apk"
             test "$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" --jq .name)" = "$filename"
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "baseline/$filename"
             printf '%s  %s\n' "$digest" "baseline/$filename" | sha256sum -c -
@@ -320,7 +242,7 @@ jobs:
       - name: Verify certificate, package, versions and native libraries
         run: |
           set -euo pipefail
-          cat > "$RUNNER_TEMP/verify-build57-apks.sh" <<'BASH'
+          cat > "$RUNNER_TEMP/verify-build58-apks.sh" <<'BASH'
           set -euo pipefail
           tools="$ANDROID_HOME/build-tools/36.0.0"
           for apk in "$@"; do
@@ -331,9 +253,9 @@ jobs:
             grep -F 'Signer #1 certificate SHA-256 digest:' <<< "$cert"
             "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
             if [[ "$apk" == baseline/* ]]; then
-              grep -F "package: name='$PACKAGE_NAME' versionCode='56' versionName='1.2.4-beta'" "$RUNNER_TEMP/badging.txt"
-            else
               grep -F "package: name='$PACKAGE_NAME' versionCode='57' versionName='1.2.5-beta'" "$RUNNER_TEMP/badging.txt"
+            else
+              grep -F "package: name='$PACKAGE_NAME' versionCode='58' versionName='1.2.6-beta'" "$RUNNER_TEMP/badging.txt"
             fi
             grep -Fx "sdkVersion:'26'" "$RUNNER_TEMP/badging.txt"
             grep -Fx "targetSdkVersion:'36'" "$RUNNER_TEMP/badging.txt"
@@ -350,7 +272,7 @@ jobs:
             done <<< "$expected"
           done
           BASH
-          bash "$RUNNER_TEMP/verify-build57-apks.sh" baseline/*.apk dist/*.apk
+          bash "$RUNNER_TEMP/verify-build58-apks.sh" baseline/*.apk dist/*.apk
           (cd dist && sha256sum *.apk > SHA256SUMS.txt)
       - name: Start the upgrade test emulator
         run: |
@@ -381,33 +303,33 @@ jobs:
           adb devices -l
           exit 1
       - name: Verify in-place updates and Android document backup roundtrips
-        run: python3 .github/scripts/verify-build57.py
+        run: python3 .github/scripts/verify-build58.py
       - name: Upload emulator UI evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RLN-Experiment-57-emulator-ui
-          path: ${{ runner.temp }}/rln-57-ui-gate/
+          name: RLN-Experiment-58-emulator-ui
+          path: ${{ runner.temp }}/rln-58-ui-gate/
           if-no-files-found: ignore
           retention-days: 7
       - name: Recheck signed APK identity and SHA-256 after emulator validation
         run: |
           set -euo pipefail
-          bash "$RUNNER_TEMP/verify-build57-apks.sh" dist/*.apk
+          bash "$RUNNER_TEMP/verify-build58-apks.sh" dist/*.apk
           cd dist
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Upload verified beta APK
         uses: actions/upload-artifact@v7
         with:
-          path: dist/RLN-Global-1.2.5-build57-beta.apk
+          path: dist/RLN-Global-1.2.6-build58-beta.apk
           archive: false
           if-no-files-found: error
           retention-days: 30
       - name: Upload verified control APK
         uses: actions/upload-artifact@v7
         with:
-          path: dist/RLN-Global-1.2.5-build57-control.apk
+          path: dist/RLN-Global-1.2.6-build58-control.apk
           archive: false
           if-no-files-found: error
           retention-days: 30
@@ -419,10 +341,10 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Upload JVM test reports
-        if: always() && steps.validated_results.outputs.reuse != 'true'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RLN-Experiment-57-JVM-reports
+          name: RLN-Experiment-58-JVM-reports
           path: |
             ${{ runner.temp }}/jvm-*/
           if-no-files-found: ignore
