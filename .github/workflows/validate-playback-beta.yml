@@ -55,7 +55,84 @@ jobs:
           test -f "$ANDROID_HOME/platforms/android-37.0/android.jar"
           test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
       - uses: gradle/actions/setup-gradle@v4
+      - name: Confirm reusable JVM and Release results for automation-only changes
+        id: validated_results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          baseline = "7b0e5d6941240c15f38824697a1ec31ec06a2441"
+          run_id = 46829201796
+          workflow = ".github/workflows/validate-playback-beta.yml"
+          archive = "RLN-Music-Player-source.tar.gz"
+          approved_changes = {workflow, ".github/scripts/verify-build57.py"}
+          prior_steps = {
+              "Extract source and record provenance",
+              "Check the SDK used by the build",
+              "Run all JVM tests",
+              "Require the Release privacy regression checks in Control and Beta",
+              "Require release lint for both configurations",
+              "Build signed beta and control",
+              "Verify certificate, package, versions and native libraries",
+          }
+          reports = {
+              15581455634: "sha256:b3b728fba0c13aebe912e061c0ff7971be10c1765ba1183d66c82d73542de0d5",
+              15580471514: "sha256:b839dbdd28c28beccc52950b218b0518312356d1a13f3bbbb134a7e7b636c4e5",
+          }
+
+          def output(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          def blocks(text):
+              parts = re.split(r"(?m)^      - name: (.+)\n", text)
+              return {"header": parts[0], **dict(zip(parts[1::2], parts[2::2]))}
+
+          def reusable():
+              changed = set(output("git", "diff", "--name-only", baseline, "HEAD").splitlines())
+              if changed - approved_changes:
+                  return False
+              if output("git", "rev-parse", f"{baseline}:{archive}") != output("git", "rev-parse", f"HEAD:{archive}"):
+                  return False
+              old = blocks(output("git", "show", f"{baseline}:{workflow}"))
+              new = blocks(Path(workflow).read_text().strip())
+              guard = "        if: steps.validated_results.outputs.reuse != 'true'\n"
+              for name in prior_steps | {"header"}:
+                  if old.get(name) != new.get(name, "").removeprefix(guard):
+                      return False
+              repo = f"repos/{os.environ['GITHUB_REPOSITORY']}"
+              run = json.loads(output("gh", "api", f"{repo}/actions/runs/{run_id}/attempts/1"))
+              if run["head_sha"] != baseline or run["path"] != workflow or run["status"] != "completed":
+                  return False
+              jobs = json.loads(output("gh", "api", f"{repo}/actions/runs/{run_id}/attempts/1/jobs"))["jobs"]
+              passed = {step["name"] for job in jobs if job["name"] == "global"
+                        for step in job["steps"] if step["conclusion"] == "success"}
+              if not prior_steps.issubset(passed):
+                  return False
+              artifacts = json.loads(output("gh", "api", f"{repo}/actions/runs/{run_id}/artifacts"))["artifacts"]
+              available = {item["id"]: item["digest"] for item in artifacts if not item["expired"]}
+              return all(available.get(item) == digest for item, digest in reports.items())
+
+          try:
+              reuse = reusable()
+          except (KeyError, ValueError, subprocess.SubprocessError):
+              reuse = False
+          if reuse:
+              print(f"Reusing JVM, Release privacy and lint results from run {run_id}, commit {baseline}.")
+              print("The prior run did not retain signed APKs. This run will rebuild both variants.")
+          else:
+              print("Could not establish matching prior results. The JVM and Release gates will run.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"reuse={str(reuse).lower()}", file=out)
+          PYTHON
       - name: Run all JVM tests
+        if: steps.validated_results.outputs.reuse != 'true'
         working-directory: source
         run: |
           set -euo pipefail
@@ -78,6 +155,7 @@ jobs:
             cp -R app/build/test-results "$RUNNER_TEMP/jvm-$enabled/app"
           done
       - name: Require the Release privacy regression checks in Control and Beta
+        if: steps.validated_results.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           python3 - <<'PYTHON'
@@ -114,6 +192,7 @@ jobs:
               print(f"Release privacy passed with rlnResolutionOwnership={enabled}")
           PYTHON
       - name: Require release lint for both configurations
+        if: steps.validated_results.outputs.reuse != 'true'
         id: release_lint
         working-directory: source
         run: |
@@ -174,7 +253,7 @@ jobs:
                   print(f"[{source}] {line}")
           PYTHON
       - name: Upload release lint logs and reports
-        if: always()
+        if: always() && steps.validated_results.outputs.reuse != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: RLN-Experiment-57-release-lint
@@ -340,7 +419,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Upload JVM test reports
-        if: always()
+        if: always() && steps.validated_results.outputs.reuse != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: RLN-Experiment-57-JVM-reports

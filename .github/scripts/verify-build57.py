@@ -140,21 +140,23 @@ def ui_tree():
         return None
 
 
-def ui_element(labels, tree, *, actionable=False):
+def ui_element(labels, tree, *, actionable=False, node_filter=None):
     if tree is None:
         return None
     wanted = {label.casefold() for label in labels}
     parents = {child: parent for parent in tree.iter() for child in parent} if actionable else {}
     for node in tree.iter("node"):
+        if node_filter is not None and not node_filter(node):
+            continue
         values = (node.get("text", "").strip(), node.get("content-desc", "").strip())
         if not any(value.casefold() in wanted for value in values):
             continue
         target = node
         if actionable:
             # Compose frequently exposes the label on a child of the clickable Surface.
-            while target is not None and (target.get("clickable") != "true" or target.get("enabled") == "false"):
+            while target is not None and target.get("enabled") != "false" and target.get("clickable") != "true":
                 target = parents.get(target)
-            if target is None:
+            if target is None or target.get("enabled") == "false":
                 continue
         coords = [int(value) for value in re.findall(r"\d+", target.get("bounds", ""))]
         if len(coords) == 4 and coords[0] < coords[2] and coords[1] < coords[3]:
@@ -172,6 +174,11 @@ def tap(*labels):
         return ui_element(labels, tree, actionable=True) or ui_element(labels, tree)
 
     tap_point(wait_for(point, "/".join(labels)))
+
+
+def tap_action(labels, description, window, node_filter):
+    point = wait_for(lambda: ui_element(labels, window(), actionable=True, node_filter=node_filter), description)
+    tap_point(point)
 
 
 def save_navigation_evidence(tree, stage):
@@ -227,24 +234,55 @@ def open_setting(title):
 
     wait_for(search_focused, "focus in Settings search", seconds=15)
     adb("shell", "input", "text", title.replace(" ", "%s"))
-    tap(title)
+    # The search box itself now has the same text as the result being clicked.
+    tap_action((title,), f"Settings result {title}", ui_tree, lambda node: (
+        node.get("package") == PACKAGE and node.get("class") == "android.widget.TextView"
+    ))
+    wait_for(documents_tree, f"Android document picker after {title}")
+
+
+def document_node(node, resource=None):
+    if not node.get("package", "").endswith(".documentsui"):
+        return False
+    return resource is None or node.get("resource-id", "").partition(":id/")[2] == resource
 
 
 def documents_tree():
     tree = ui_tree()
-    if tree is not None and any(node.get("package", "").endswith(".documentsui") for node in tree.iter("node")):
+    if tree is not None and any(document_node(node) for node in tree.iter("node")):
         return tree
     return None
 
 
+def document_container(tree, resource):
+    if tree is None:
+        return None
+    return next((node for node in tree.iter("node") if document_node(node, resource)), None)
+
+
+def downloads_open(tree):
+    toolbar = document_container(tree, "toolbar")
+    return ui_element(("Downloads",), toolbar, node_filter=lambda node: (
+        document_node(node) and node.get("class") == "android.widget.TextView"
+    )) is not None
+
+
 def open_downloads_if_needed():
     tree = wait_for(documents_tree, "Android document picker")
-    if ui_element(("Downloads",), tree):
+    if downloads_open(tree):
         return
-    root = ui_element(("Show roots", "Open navigation drawer"), tree)
-    if root:
-        tap_point(root)
-        tap("Downloads")
+    if document_container(tree, "roots_list") is None:
+        tap_action(("Show roots", "Open navigation drawer"), "DocumentsUI roots menu", documents_tree, document_node)
+    tap_action(("Downloads",), "Downloads root in DocumentsUI",
+               lambda: document_container(documents_tree(), "roots_list"),
+               lambda node: document_node(node, "title"))
+    wait_for(lambda: downloads_open(documents_tree()), "Downloads header in DocumentsUI")
+
+
+def document_name_present(name):
+    return ui_element((name,), documents_tree(), node_filter=lambda node: (
+        document_node(node, "title") and node.get("class") == "android.widget.EditText"
+    ))
 
 
 def read_backup(name):
@@ -261,9 +299,10 @@ def read_backup(name):
 def export_backup(name, marker):
     adb("shell", "rm", "-f", f"{DOWNLOADS}/{name}")
     open_setting("Export data")
-    wait_for(lambda: ui_element((name,), ui_tree()), f"document name {name}")
+    wait_for(lambda: document_name_present(name), f"default export filename {name}")
     open_downloads_if_needed()
-    tap("Save")
+    tap_action(("Save",), "enabled DocumentsUI save button", documents_tree,
+               lambda node: document_node(node, "button1"))
     doc = wait_for(lambda: read_backup(name), f"saved backup {name}")
     assert doc["settings"]["playback"]["autoplay"] is (marker == "legacy")
     assert f"rln-{marker}" in {p["id"] for p in doc["library"]["playlists"]}
@@ -274,10 +313,9 @@ def export_backup(name, marker):
 def verify_backup():
     export_backup(BACKUP, "retained")
     open_setting("Import data")
-    tree = wait_for(documents_tree, "Android import picker")
-    if not ui_element((LEGACY_BACKUP,), tree):
-        open_downloads_if_needed()
-    tap(LEGACY_BACKUP)
+    open_downloads_if_needed()
+    tap_action((LEGACY_BACKUP,), "legacy backup file in Downloads", documents_tree,
+               lambda node: document_node(node, "title") and node.get("class") == "android.widget.TextView")
     # Check that the signed app persisted the imported preferences, playlist and history,
     # distinct from the fixtures used for the in-place upgrade checks.
     wait_for(
