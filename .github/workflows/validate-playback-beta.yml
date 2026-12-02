@@ -38,7 +38,7 @@ jobs:
           done
           mkdir source
           tar -xzf RLN-Music-Player-source.tar.gz -C source
-          echo '63c27233f3d6565ea216a72525075f135364d9970e1f70a825751649fd473974  RLN-Music-Player-source.tar.gz' | sha256sum -c -
+          echo '5086fcd8e35eb3e81a4a9d5fad73451b6d828eb1c3159f81413c9c852e49d768  RLN-Music-Player-source.tar.gz' | sha256sum -c -
           git rev-parse HEAD
       - uses: actions/setup-java@v4
         with:
