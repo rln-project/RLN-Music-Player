@@ -38,7 +38,7 @@ jobs:
           done
           mkdir source
           tar -xzf RLN-Music-Player-source.tar.gz -C source
-          echo 'ed93c7eb5119d8f1e23744838afa1ca436ebea600deac29b65fbf69a5e093747  RLN-Music-Player-source.tar.gz' | sha256sum -c -
+          echo '0a9a16ca986b10d9cbb42e66214a85edc79c3b449e19e953f157645b0ef3e3f2  RLN-Music-Player-source.tar.gz' | sha256sum -c -
           git rev-parse HEAD
       - uses: actions/setup-java@v4
         with:
@@ -55,6 +55,13 @@ jobs:
           test -f "$ANDROID_HOME/platforms/android-37.0/android.jar"
           test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
       - uses: gradle/actions/setup-gradle@v4
+      - name: Repeat RemoteLink socket regression tests
+        working-directory: source
+        run: |
+          set -euo pipefail
+          for attempt in {1..10}; do
+            ./gradlew --no-build-cache --no-daemon -PrlnPlaybackBeta=true -PrlnEarlyFallback=false :core:testDebugUnitTest --tests 'com.opentune.data.remote.RemoteLinkTest' --rerun-tasks
+          done
       - name: Run all JVM tests
         working-directory: source
         run: |
@@ -347,6 +354,8 @@ jobs:
           name: RLN-Experiment-58-JVM-reports
           path: |
             ${{ runner.temp }}/jvm-*/
+            source/core/build/test-results/
+            source/app/build/test-results/
           if-no-files-found: ignore
           retention-days: 30
       - name: Stop the test emulator
